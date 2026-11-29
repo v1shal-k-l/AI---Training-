@@ -14,9 +14,12 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
 from ai import config as ai_config
-from ai.agent import InsightAgentError, mlflow_trace_url, run_insight_agent, tag_trace
+from ai.agent import (
+    InsightAgentError, mlflow_steps, mlflow_trace_url, run_copilot, run_insight_agent, tag_trace,
+)
 from ai.prompts import PROMPT_VERSION as INSIGHT_PROMPT_VERSION
 from ai.live_eval import run_live_eval
+from ai.committee import run_committee
 
 
 load_dotenv()
@@ -72,6 +75,20 @@ class TransactionRequest(BaseModel):
     units: float = Field(gt=0)            # must be more than 0
     # No price here on purpose: the backend uses the asset's reference price,
     # so a client can't record a trade at a made-up price.
+
+
+class ChatTurn(BaseModel):
+    role: Literal["user", "assistant"]
+    # 12,000 chars: room for a whole AI Committee report ("💬 Ask about this report")
+    content: str = Field(min_length=1, max_length=12000)
+
+
+class CopilotRequest(BaseModel):
+    question: str = Field(min_length=1, max_length=1000)
+    portfolio_id: int | None = None   # the portfolio the user is looking at, if any
+    # Recent chat, oldest first, so follow-ups ("compare those two") make sense.
+    # Sent by the browser; the agent stays read-only and still takes every number from tools.
+    history: list[ChatTurn] = Field(default_factory=list, max_length=12)
 
 # =====================================================
 # HEALTH CHECK
@@ -549,6 +566,204 @@ def generate_insight(portfolio_id: int,background_tasks: BackgroundTasks):
     }
 
 # =====================================================
+# AI COMMITTEE  (AI Insights page)
+# Analyst + Risk Officer (with tools) -> Chair writes the memo -> Compliance checks it.
+# The roles themselves live in ai/committee.py.
+# =====================================================
+
+def save_committee_run(portfolio_id, status, error_type, memo, latency_ms, token_usage,
+                       mlflow_trace_id, prompt_version, stages):
+    """One committee = one ai_runs row (run_type COMMITTEE) + one trace_events row per step.
+    Returns {run_id, trace_id, created_at}."""
+    conn = get_db_connection()
+    cur = conn.cursor()
+    try:
+        cur.execute("""
+            INSERT INTO ai_runs (
+                portfolio_id, trace_id, model_id, prompt_version, status, latency_ms,
+                token_usage, error_type, generated_summary, mlflow_trace_id, run_type
+            )
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'COMMITTEE')
+            RETURNING run_id, trace_id, created_at;
+        """, (portfolio_id, str(uuid.uuid4()), ai_config.MODEL_ID, prompt_version, status,
+              latency_ms, token_usage, error_type, memo, mlflow_trace_id))
+        run = cur.fetchone()
+        save_trace_events(cur, run["run_id"], stages)
+        conn.commit()
+        return run
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        cur.close()
+        conn.close()
+
+
+@app.post("/portfolios/{portfolio_id}/committee")
+def run_ai_committee(portfolio_id: int, background_tasks: BackgroundTasks):
+    """
+    Runs the AI Committee on one portfolio and saves it as a COMMITTEE run.
+
+    The run is SUCCESS when Compliance approves the memo. If Compliance still rejects it
+    after the Chair's one revision, the run is saved as FAILED (COMPLIANCE_REJECTED) -
+    the memo is still returned so the advisor can see why it was blocked.
+    """
+    # 1. Portfolio must exist (checked before spending any AI calls)
+    conn = get_db_connection()
+    cur = conn.cursor()
+    cur.execute("SELECT 1 FROM portfolios WHERE portfolio_id = %s;", (portfolio_id,))
+    found = cur.fetchone()
+    cur.close()
+    conn.close()
+    if not found:
+        raise HTTPException(status_code=404, detail="Portfolio not found")
+
+    # 2. Run the committee
+    started_at, start = datetime.now(), time.perf_counter()
+    try:
+        result = run_committee(portfolio_id)
+    except InsightAgentError as e:
+        if e.error_type == "NO_DATA":       # no holdings - nothing to review, nothing to save
+            raise HTTPException(status_code=400, detail="Portfolio has no holdings to analyse")
+        # Model error, timeout, ... -> save a FAILED run so error rate and Trace Explorer stay honest
+        run = save_committee_run(
+            portfolio_id, "FAILED", e.error_type, None, elapsed_ms(start), None,
+            e.mlflow_trace_id, None, [("AI_COMMITTEE", started_at, elapsed_ms(start), "FAILED")],
+        )
+        tag_trace(e.mlflow_trace_id, run_id=run["run_id"])
+        raise HTTPException(
+            status_code=502,
+            detail=f"AI Committee failed ({e.error_type}). Run {run['run_id']} was saved as FAILED.",
+        )
+
+    # 3. Save it: SUCCESS if Compliance approved, otherwise FAILED with the reason
+    approved = result["approved"]
+    run = save_committee_run(
+        portfolio_id,
+        "SUCCESS" if approved else "FAILED",
+        None if approved else "COMPLIANCE_REJECTED",
+        result["memo"], result["latency_ms"], result["token_usage"],
+        result["mlflow_trace_id"], result["prompt_version"], result["stages"],
+    )
+    tag_trace(result["mlflow_trace_id"], run_id=run["run_id"])
+
+    # Live evaluation in the background (same scores as the insight agent, see ai/live_eval.py) -
+    # results appear in MLflow -> trace -> Assessments. The user never waits for it.
+    background_tasks.add_task(
+        run_live_eval, result["mlflow_trace_id"], portfolio_id, result["memo"],
+        result["latency_ms"], result["token_usage"],
+    )
+
+    return {
+        "run_id": run["run_id"],
+        "trace_id": run["trace_id"],
+        "mlflow_trace_id": result["mlflow_trace_id"],
+        "mlflow_url": mlflow_trace_url(result["mlflow_trace_id"]),
+        "portfolio_id": portfolio_id,
+        "portfolio_name": result["portfolio_name"],
+        "investment_style": result["investment_style"],
+        "status": "SUCCESS" if approved else "FAILED",
+        "review_status": "DRAFT" if approved else "BLOCKED",
+        "model_id": result["model_id"],
+        "prompt_version": result["prompt_version"],
+        "latency_ms": result["latency_ms"],
+        "token_usage": result["token_usage"],
+        # what each committee member said
+        "analyst": result["analyst"],
+        "analyst_tools": result["analyst_tools"],
+        "risk": result["risk"],
+        "risk_tools": result["risk_tools"],
+        "draft_memo": result["draft_memo"],
+        "memo": result["memo"],
+        "revised": result["revised"],
+        "approved": approved,
+        "compliance": result["compliance"],
+        "fact_sheet": result["fact_sheet"],
+        # the steps, for a quick timeline on the page (full detail is in Trace Explorer / MLflow)
+        "stages": [{"name": s[0], "ms": s[2], "status": s[3]} for s in result["stages"]],
+        "data_limitations": DATA_LIMITATIONS,
+        "created_at": run["created_at"],
+    }
+
+# =====================================================
+# COPILOT  (Ask AI panel)
+# =====================================================
+
+def save_copilot_run(question, portfolio_id, status, latency_ms, token_usage, error_type,
+                     answer, mlflow_trace_id, model_id, prompt_version, started_at):
+    """One question = one ai_runs row (run_type COPILOT) + one AI_INFERENCE stage.
+    The detailed steps (model + tool calls) are in MLflow - see mlflow_steps()."""
+    conn = get_db_connection()
+    cur = conn.cursor()
+    try:
+        cur.execute("""
+            INSERT INTO ai_runs (
+                portfolio_id, trace_id, model_id, prompt_version, status, latency_ms,
+                token_usage, error_type, generated_summary, mlflow_trace_id, run_type, user_question
+            )
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'COPILOT', %s)
+            RETURNING run_id, trace_id, created_at;
+        """, (portfolio_id, str(uuid.uuid4()), model_id, prompt_version, status, latency_ms,
+              token_usage, error_type, answer, mlflow_trace_id, question))
+        run = cur.fetchone()
+        save_trace_events(cur, run["run_id"], [("AI_INFERENCE", started_at, latency_ms, status)])
+        conn.commit()
+        return run
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        cur.close()
+        conn.close()
+
+
+@app.post("/copilot/ask")
+def copilot_ask(payload: CopilotRequest):
+    """Ask the read-only AI agent about the portfolios. Saved as a COPILOT run,
+    so it shows in Runs, Trace Explorer and Feedback like any insight."""
+    if payload.portfolio_id is not None:
+        conn = get_db_connection()
+        cur = conn.cursor()
+        cur.execute("SELECT 1 FROM portfolios WHERE portfolio_id = %s;", (payload.portfolio_id,))
+        found = cur.fetchone()
+        cur.close()
+        conn.close()
+        if not found:
+            raise HTTPException(status_code=404, detail="Portfolio not found")
+
+    started_at, start = datetime.now(), time.perf_counter()
+    try:
+        ai = run_copilot(
+            payload.question, payload.portfolio_id, [t.model_dump() for t in payload.history]
+        )
+    except InsightAgentError as e:
+        run = save_copilot_run(payload.question, payload.portfolio_id, "FAILED", elapsed_ms(start), None,
+                               e.error_type, None, e.mlflow_trace_id, ai_config.MODEL_ID, None, started_at)
+        tag_trace(e.mlflow_trace_id, run_id=run["run_id"])
+        raise HTTPException(
+            status_code=502,
+            detail=f"Copilot failed ({e.error_type}). Run {run['run_id']} was saved as FAILED.",
+        )
+
+    run = save_copilot_run(payload.question, payload.portfolio_id, "SUCCESS", ai["latency_ms"],
+                           ai["token_usage"], None, ai["answer"], ai["mlflow_trace_id"],
+                           ai["model_id"], ai["prompt_version"], started_at)
+    tag_trace(ai["mlflow_trace_id"], run_id=run["run_id"])
+
+    return {
+        "run_id": run["run_id"],
+        "trace_id": run["trace_id"],
+        "question": payload.question,
+        "answer": ai["answer"],
+        "tools_called": ai["tools_called"],
+        "latency_ms": ai["latency_ms"],
+        "token_usage": ai["token_usage"],
+        "model_id": ai["model_id"],
+        "mlflow_url": mlflow_trace_url(ai["mlflow_trace_id"]),
+        "created_at": run["created_at"],
+    }
+
+# =====================================================
 # OBSERVABILITY METRICS
 # =====================================================
 
@@ -637,6 +852,8 @@ def get_runs():
             latency_ms,
             error_type,
             mlflow_trace_id,
+            run_type,
+            user_question,
             created_at
 
         FROM ai_runs
@@ -672,6 +889,8 @@ def get_trace_events(run_id: int):
             latency_ms,
             error_type,
             mlflow_trace_id,
+            run_type,
+            user_question,
             created_at
         FROM ai_runs
         WHERE run_id = %s;
@@ -703,7 +922,12 @@ def get_trace_events(run_id: int):
     conn.close()
 
     # Run details + its steps in one object (+ link to the same run in the MLflow UI)
-    return {**run, "mlflow_url": mlflow_trace_url(run["mlflow_trace_id"]), "stages": stages}
+    return {
+        **run,
+        "mlflow_url": mlflow_trace_url(run["mlflow_trace_id"]),
+        "stages": stages,                                     # coarse steps (Postgres)
+        "agent_steps": mlflow_steps(run["mlflow_trace_id"]),  # every model + tool call (MLflow)
+    }
 # =====================================================
 # FEEDBACK
 # =====================================================

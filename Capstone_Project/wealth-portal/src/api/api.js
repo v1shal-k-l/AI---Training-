@@ -170,3 +170,26 @@ export async function getFeedback() {
   // Backend returns exactly the fields the pages use — no conversion needed
   return apiFetch('/feedback')
 }
+
+// Run the AI Committee on one portfolio (AI Insights page). Takes ~20 seconds.
+// Returns { run_id, analyst, risk, memo, draft_memo, revised, approved, compliance,
+//           stages, review_status, latency_ms, token_usage, model_id, ... }
+export async function runCommittee(portfolioId) {
+  return apiFetch(`/portfolios/${portfolioId}/committee`, { method: 'POST' })
+}
+
+// Ask the read-only AI agent a question (✨ Ask AI panel).
+// portfolioId = the portfolio on screen, if any, so "my portfolio" means that one.
+// history = earlier chat [{ role: 'user' | 'assistant', content }], oldest first — the agent's memory.
+// Returns { run_id, answer, tools_called, latency_ms, token_usage, model_id, mlflow_url, ... }
+export async function askCopilot(question, portfolioId = null, history = []) {
+  return apiFetch('/copilot/ask', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      question,
+      portfolio_id: portfolioId ? Number(portfolioId) : null,
+      history
+    })
+  })
+}
