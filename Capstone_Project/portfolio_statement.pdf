@@ -1,0 +1,98 @@
+%PDF-1.4
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [3 0 R] /Count 1 >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 4 0 R /F2 5 0 R >> >> /Contents 6 0 R >>
+endobj
+4 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>
+endobj
+5 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Courier-Bold >>
+endobj
+6 0 obj
+<< /Length 1522 >>
+stream
+BT
+50 790 Td
+/F2 16 Tf
+(Synthetic Brokerage - Quarterly Portfolio Statement) Tj
+0 -24 Td
+/F1 10 Tf
+() Tj
+0 -18 Td
+/F1 10 Tf
+(Account Holder: USR001     Portfolio: Technology Growth Portfolio) Tj
+0 -18 Td
+/F1 10 Tf
+(Statement Period: 01-Jul-2026 to 30-Sep-2026     Currency: USD) Tj
+0 -18 Td
+/F1 10 Tf
+() Tj
+0 -18 Td
+/F2 12 Tf
+(Holdings Summary) Tj
+0 -20 Td
+/F1 10 Tf
+(Symbol    Description              Units       Price      Market Value) Tj
+0 -18 Td
+/F1 10 Tf
+(AAPL      Apple Inc                140.0000    220.00     30,800.00) Tj
+0 -18 Td
+/F1 10 Tf
+(MSFT      Microsoft Corp            80.0000    450.00     36,000.00) Tj
+0 -18 Td
+/F1 10 Tf
+(NVDA      NVIDIA Corp               40.0000    750.00     30,000.00) Tj
+0 -18 Td
+/F1 10 Tf
+(GOOGL     Alphabet Inc             100.0000    190.00     19,000.00) Tj
+0 -18 Td
+/F1 10 Tf
+(AMZN      Amazon Inc                75.0000    210.00     15,750.00) Tj
+0 -18 Td
+/F1 10 Tf
+(SPY       S&P 500 ETF               40.0000    600.00     24,000.00) Tj
+0 -18 Td
+/F1 10 Tf
+(BND       Bond ETF                 100.0000     85.00      8,500.00) Tj
+0 -18 Td
+/F1 10 Tf
+(TSLA      Tesla Inc                 10.0000    300.00      3,000.00) Tj
+0 -18 Td
+/F1 10 Tf
+() Tj
+0 -18 Td
+/F1 10 Tf
+(Cash Balance                                              2,450.00) Tj
+0 -18 Td
+/F2 10 Tf
+(Total Portfolio Value                                   169,500.00) Tj
+0 -18 Td
+/F1 10 Tf
+() Tj
+0 -18 Td
+/F1 8 Tf
+(This statement contains synthetic data generated for training purposes only.) Tj
+0 -16 Td
+ET
+endstream
+endobj
+xref
+0 7
+0000000000 65535 f 
+0000000009 00000 n 
+0000000058 00000 n 
+0000000115 00000 n 
+0000000251 00000 n 
+0000000319 00000 n 
+0000000392 00000 n 
+trailer
+<< /Size 7 /Root 1 0 R >>
+startxref
+1966
+%%EOF
