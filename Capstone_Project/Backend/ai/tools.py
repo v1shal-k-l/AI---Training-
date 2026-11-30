@@ -90,6 +90,41 @@ def compute_concentration(portfolio_id: int) -> dict:
     }
 
 
+def compute_sectors(portfolio_id: int) -> dict:
+    data = load_holdings(portfolio_id)
+    if "error" in data:
+        return data
+    holdings = data["holdings"]
+    if not holdings:
+        return {"error": "Portfolio has no holdings"}
+
+    total = sum(h["value"] for h in holdings)
+
+    # Add up the value per sector
+    sectors = {}
+    for h in holdings:
+        sector = h["sector"] or "Other"
+        sectors[sector] = sectors.get(sector, 0) + h["value"]
+
+    rows = []
+    for sector, value in sectors.items():
+        rows.append({"sector": sector, "value": round(value, 2), "weight_pct": round(value / total * 100, 1)})
+    rows.sort(key=lambda r: r["value"], reverse=True)      # biggest sector first
+
+    # Stress test: what a 20% fall in the biggest sector would cost (a scenario, not a forecast)
+    biggest = rows[0]
+    loss = biggest["value"] * 0.20
+    return {
+        "sectors": rows,
+        "stress_test": {
+            "sector": biggest["sector"],
+            "drop_pct": 20,
+            "loss": round(loss, 2),
+            "loss_pct": round(loss / total * 100, 1),
+        },
+    }
+
+
 def load_portfolios() -> list[dict]:
     conn = get_db_connection()
     cur = conn.cursor()
@@ -131,6 +166,12 @@ def check_concentration(portfolio_id: int) -> dict:
 
 
 @tool
+def check_sectors(portfolio_id: int) -> dict:
+    """Get value and weight % per sector, and what a 20% fall in the biggest sector would cost (a scenario, not a forecast)."""
+    return compute_sectors(portfolio_id)
+
+
+@tool
 def get_recent_transactions(portfolio_id: int, limit: int = 5) -> list[dict]:
     """Get the most recent buy/sell transactions of a portfolio (newest first)."""
     conn = get_db_connection()
@@ -151,4 +192,5 @@ def get_recent_transactions(portfolio_id: int, limit: int = 5) -> list[dict]:
         conn.close()
 
 
-ALL_TOOLS = [list_portfolios, get_portfolio_holdings, calculate_allocation, check_concentration, get_recent_transactions]
+ALL_TOOLS = [list_portfolios, get_portfolio_holdings, calculate_allocation, check_concentration,
+             check_sectors, get_recent_transactions]

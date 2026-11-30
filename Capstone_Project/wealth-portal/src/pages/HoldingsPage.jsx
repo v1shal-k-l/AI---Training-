@@ -1,6 +1,7 @@
 import { useState, useEffect } from 'react'
 import { getPortfolios, getHoldings, getAssets, getTransactions, createTransaction } from '../api/api'
 import { useParams } from 'react-router-dom'
+import { HOLDINGS_CHANGED_EVENT } from '../components/copilotEvents'
 
 //                                     ↑          ↑
 //                              two new imports we just added
@@ -51,6 +52,21 @@ function HoldingsPage() {
     }
     loadInitial()
   }, [portfolioId])
+
+  // 📎 Statement reconciliation in the Ask AI panel changed this portfolio → reload it
+  useEffect(() => {
+    const onChanged = async (e) => {
+      if (!selectedId || e.detail.portfolioId !== String(selectedId)) return
+      const [holdingsData, txnData] = await Promise.all([
+        getHoldings(selectedId),
+        getTransactions(selectedId)
+      ])
+      setHoldings(holdingsData)
+      setTransactions(txnData)
+    }
+    window.addEventListener(HOLDINGS_CHANGED_EVENT, onChanged)
+    return () => window.removeEventListener(HOLDINGS_CHANGED_EVENT, onChanged)
+  }, [selectedId])
 
     // When user picks a portfolio from dropdown
   const loadPortfolioData = async (id) => {

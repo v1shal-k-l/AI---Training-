@@ -9,13 +9,22 @@ from typing import Literal
 from dotenv import load_dotenv
 from psycopg2.extras import RealDictCursor
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, BackgroundTasks, UploadFile, File
 from fastapi.middleware.cors import CORSMiddleware
+from psycopg2.extras import Json
 from pydantic import BaseModel, Field
 
 from ai import config as ai_config
-from ai.agent import InsightAgentError, mlflow_trace_url, run_insight_agent, tag_trace
+from ai.agent import (
+    InsightAgentError, mlflow_steps, mlflow_trace_url, run_copilot, run_insight_agent, tag_trace,
+)
 from ai.prompts import PROMPT_VERSION as INSIGHT_PROMPT_VERSION
+from ai.live_eval import run_live_eval
+from ai.committee import run_committee
+from ai.statements import (
+    EXTRACTION_PROMPT_VERSION, StatementError, extract_pdf_text, reconcile, run_statement_extraction,
+)
+
 
 load_dotenv()
 
@@ -71,6 +80,34 @@ class TransactionRequest(BaseModel):
     # No price here on purpose: the backend uses the asset's reference price,
     # so a client can't record a trade at a made-up price.
 
+
+class CreatePortfolioRequest(BaseModel):
+    portfolio_name: str = Field(min_length=1, max_length=100)
+    owner_code: str = Field(default="USR001", min_length=1, max_length=50)
+    investment_style: str | None = Field(default=None, max_length=50)
+    base_currency: str = Field(default="USD", min_length=1, max_length=10)
+
+
+class ChatTurn(BaseModel):
+    role: Literal["user", "assistant"]
+    # 12,000 chars: room for a whole AI Committee report ("💬 Ask about this report")
+    content: str = Field(min_length=1, max_length=12000)
+
+
+class CopilotRequest(BaseModel):
+    question: str = Field(min_length=1, max_length=1000)
+    portfolio_id: int | None = None   # the portfolio the user is looking at, if any
+    # Recent chat, oldest first, so follow-ups ("compare those two") make sense.
+    # Sent by the browser; the agent stays read-only and still takes every number from tools.
+    history: list[ChatTurn] = Field(default_factory=list, max_length=12)
+
+
+class ApplyReconciliationRequest(BaseModel):
+    document_id: int
+    # Only the symbols the advisor ticked. New units are NOT sent by the browser:
+    # the backend re-reads them from the saved extraction, so nobody can post made-up numbers.
+    symbols: list[str] = Field(min_length=1, max_length=200)
+
 # =====================================================
 # HEALTH CHECK
 # =====================================================
@@ -109,6 +146,28 @@ def get_portfolios():
     conn.close()
 
     return data
+
+
+@app.post("/portfolios", status_code=201)
+def create_portfolio(payload: CreatePortfolioRequest):
+    portfolio_name = payload.portfolio_name.strip()
+    if not portfolio_name:
+        raise HTTPException(status_code=422, detail="Portfolio name cannot be blank")
+
+    conn = get_db_connection()
+    cur = conn.cursor()
+    try:
+        cur.execute("""
+            INSERT INTO portfolios (owner_code, portfolio_name, investment_style, base_currency)
+            VALUES (%s, %s, %s, %s)
+            RETURNING portfolio_id, portfolio_name, investment_style, owner_code, base_currency, created_at;
+        """, (payload.owner_code, portfolio_name, payload.investment_style, payload.base_currency))
+        portfolio = cur.fetchone()
+        conn.commit()
+        return portfolio
+    finally:
+        cur.close()
+        conn.close()
 
 # =====================================================
 # HOLDINGS
@@ -389,7 +448,7 @@ def save_failed_run(cur, portfolio_id, error_type, latency_ms, mlflow_trace_id, 
 
 
 @app.post("/portfolios/{portfolio_id}/insights")
-def generate_insight(portfolio_id: int):
+def generate_insight(portfolio_id: int,background_tasks: BackgroundTasks):
     """
     Generates an insight AND records it:
       - one row in ai_runs   (the run itself → real run_id and trace_id)
@@ -523,7 +582,9 @@ def generate_insight(portfolio_id: int):
 
     # Lets you search the MLflow UI by our run id (tags.run_id = '42').
     tag_trace(ai["mlflow_trace_id"], run_id=run["run_id"])
-
+    background_tasks.add_task(
+        run_live_eval, ai["mlflow_trace_id"], portfolio_id, summary, latency_ms, ai["token_usage"]
+    )
     return {
         "run_id": run["run_id"],
         "trace_id": trace_id,
@@ -542,6 +603,475 @@ def generate_insight(portfolio_id: int):
         "asset_allocation": allocation,
         "data_limitations": DATA_LIMITATIONS,
         "created_at": run["created_at"],
+    }
+
+# =====================================================
+# AI COMMITTEE  (AI Insights page)
+# Analyst + Risk Officer (with tools) -> Chair writes the memo -> Compliance checks it.
+# The roles themselves live in ai/committee.py.
+# =====================================================
+
+def save_committee_run(portfolio_id, status, error_type, memo, latency_ms, token_usage,
+                       mlflow_trace_id, prompt_version, stages):
+    """One committee = one ai_runs row (run_type COMMITTEE) + one trace_events row per step.
+    Returns {run_id, trace_id, created_at}."""
+    conn = get_db_connection()
+    cur = conn.cursor()
+    try:
+        cur.execute("""
+            INSERT INTO ai_runs (
+                portfolio_id, trace_id, model_id, prompt_version, status, latency_ms,
+                token_usage, error_type, generated_summary, mlflow_trace_id, run_type
+            )
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'COMMITTEE')
+            RETURNING run_id, trace_id, created_at;
+        """, (portfolio_id, str(uuid.uuid4()), ai_config.MODEL_ID, prompt_version, status,
+              latency_ms, token_usage, error_type, memo, mlflow_trace_id))
+        run = cur.fetchone()
+        save_trace_events(cur, run["run_id"], stages)
+        conn.commit()
+        return run
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        cur.close()
+        conn.close()
+
+
+@app.post("/portfolios/{portfolio_id}/committee")
+def run_ai_committee(portfolio_id: int, background_tasks: BackgroundTasks):
+    """
+    Runs the AI Committee on one portfolio and saves it as a COMMITTEE run.
+
+    The run is SUCCESS when Compliance approves the memo. If Compliance still rejects it
+    after the Chair's one revision, the run is saved as FAILED (COMPLIANCE_REJECTED) -
+    the memo is still returned so the advisor can see why it was blocked.
+    """
+    # 1. Portfolio must exist (checked before spending any AI calls)
+    conn = get_db_connection()
+    cur = conn.cursor()
+    cur.execute("SELECT 1 FROM portfolios WHERE portfolio_id = %s;", (portfolio_id,))
+    found = cur.fetchone()
+    cur.close()
+    conn.close()
+    if not found:
+        raise HTTPException(status_code=404, detail="Portfolio not found")
+
+    # 2. Run the committee
+    started_at, start = datetime.now(), time.perf_counter()
+    try:
+        result = run_committee(portfolio_id)
+    except InsightAgentError as e:
+        if e.error_type == "NO_DATA":       # no holdings - nothing to review, nothing to save
+            raise HTTPException(status_code=400, detail="Portfolio has no holdings to analyse")
+        # Model error, timeout, ... -> save a FAILED run so error rate and Trace Explorer stay honest
+        run = save_committee_run(
+            portfolio_id, "FAILED", e.error_type, None, elapsed_ms(start), None,
+            e.mlflow_trace_id, None, [("AI_COMMITTEE", started_at, elapsed_ms(start), "FAILED")],
+        )
+        tag_trace(e.mlflow_trace_id, run_id=run["run_id"])
+        raise HTTPException(
+            status_code=502,
+            detail=f"AI Committee failed ({e.error_type}). Run {run['run_id']} was saved as FAILED.",
+        )
+
+    # 3. Save it: SUCCESS if Compliance approved, otherwise FAILED with the reason
+    approved = result["approved"]
+    run = save_committee_run(
+        portfolio_id,
+        "SUCCESS" if approved else "FAILED",
+        None if approved else "COMPLIANCE_REJECTED",
+        result["memo"], result["latency_ms"], result["token_usage"],
+        result["mlflow_trace_id"], result["prompt_version"], result["stages"],
+    )
+    tag_trace(result["mlflow_trace_id"], run_id=run["run_id"])
+
+    # Live evaluation in the background (same scores as the insight agent, see ai/live_eval.py) -
+    # results appear in MLflow -> trace -> Assessments. The user never waits for it.
+    background_tasks.add_task(
+        run_live_eval, result["mlflow_trace_id"], portfolio_id, result["memo"],
+        result["latency_ms"], result["token_usage"],
+    )
+
+    return {
+        "run_id": run["run_id"],
+        "trace_id": run["trace_id"],
+        "mlflow_trace_id": result["mlflow_trace_id"],
+        "mlflow_url": mlflow_trace_url(result["mlflow_trace_id"]),
+        "portfolio_id": portfolio_id,
+        "portfolio_name": result["portfolio_name"],
+        "investment_style": result["investment_style"],
+        "status": "SUCCESS" if approved else "FAILED",
+        "review_status": "DRAFT" if approved else "BLOCKED",
+        "model_id": result["model_id"],
+        "prompt_version": result["prompt_version"],
+        "latency_ms": result["latency_ms"],
+        "token_usage": result["token_usage"],
+        # what each committee member said
+        "analyst": result["analyst"],
+        "analyst_tools": result["analyst_tools"],
+        "risk": result["risk"],
+        "risk_tools": result["risk_tools"],
+        "draft_memo": result["draft_memo"],
+        "memo": result["memo"],
+        "revised": result["revised"],
+        "approved": approved,
+        "compliance": result["compliance"],
+        "fact_sheet": result["fact_sheet"],
+        # the steps, for a quick timeline on the page (full detail is in Trace Explorer / MLflow)
+        "stages": [{"name": s[0], "ms": s[2], "status": s[3]} for s in result["stages"]],
+        "data_limitations": DATA_LIMITATIONS,
+        "created_at": run["created_at"],
+    }
+
+# =====================================================
+# COPILOT  (Ask AI panel)
+# =====================================================
+
+def save_copilot_run(question, portfolio_id, status, latency_ms, token_usage, error_type,
+                     answer, mlflow_trace_id, model_id, prompt_version, started_at):
+    """One question = one ai_runs row (run_type COPILOT) + one AI_INFERENCE stage.
+    The detailed steps (model + tool calls) are in MLflow - see mlflow_steps()."""
+    conn = get_db_connection()
+    cur = conn.cursor()
+    try:
+        cur.execute("""
+            INSERT INTO ai_runs (
+                portfolio_id, trace_id, model_id, prompt_version, status, latency_ms,
+                token_usage, error_type, generated_summary, mlflow_trace_id, run_type, user_question
+            )
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'COPILOT', %s)
+            RETURNING run_id, trace_id, created_at;
+        """, (portfolio_id, str(uuid.uuid4()), model_id, prompt_version, status, latency_ms,
+              token_usage, error_type, answer, mlflow_trace_id, question))
+        run = cur.fetchone()
+        save_trace_events(cur, run["run_id"], [("AI_INFERENCE", started_at, latency_ms, status)])
+        conn.commit()
+        return run
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        cur.close()
+        conn.close()
+
+
+@app.post("/copilot/ask")
+def copilot_ask(payload: CopilotRequest):
+    """Ask the read-only AI agent about the portfolios. Saved as a COPILOT run,
+    so it shows in Runs, Trace Explorer and Feedback like any insight."""
+    if payload.portfolio_id is not None:
+        conn = get_db_connection()
+        cur = conn.cursor()
+        cur.execute("SELECT 1 FROM portfolios WHERE portfolio_id = %s;", (payload.portfolio_id,))
+        found = cur.fetchone()
+        cur.close()
+        conn.close()
+        if not found:
+            raise HTTPException(status_code=404, detail="Portfolio not found")
+
+    started_at, start = datetime.now(), time.perf_counter()
+    try:
+        ai = run_copilot(
+            payload.question, payload.portfolio_id, [t.model_dump() for t in payload.history]
+        )
+    except InsightAgentError as e:
+        run = save_copilot_run(payload.question, payload.portfolio_id, "FAILED", elapsed_ms(start), None,
+                               e.error_type, None, e.mlflow_trace_id, ai_config.MODEL_ID, None, started_at)
+        tag_trace(e.mlflow_trace_id, run_id=run["run_id"])
+        raise HTTPException(
+            status_code=502,
+            detail=f"Copilot failed ({e.error_type}). Run {run['run_id']} was saved as FAILED.",
+        )
+
+    run = save_copilot_run(payload.question, payload.portfolio_id, "SUCCESS", ai["latency_ms"],
+                           ai["token_usage"], None, ai["answer"], ai["mlflow_trace_id"],
+                           ai["model_id"], ai["prompt_version"], started_at)
+    tag_trace(ai["mlflow_trace_id"], run_id=run["run_id"])
+
+    return {
+        "run_id": run["run_id"],
+        "trace_id": run["trace_id"],
+        "question": payload.question,
+        "answer": ai["answer"],
+        "tools_called": ai["tools_called"],
+        "latency_ms": ai["latency_ms"],
+        "token_usage": ai["token_usage"],
+        "model_id": ai["model_id"],
+        "mlflow_url": mlflow_trace_url(ai["mlflow_trace_id"]),
+        "created_at": run["created_at"],
+    }
+
+# =====================================================
+# STATEMENT UPLOAD -> HOLDINGS EXTRACTION -> RECONCILIATION  (📎 in the Ask AI panel)
+#   1. POST  /portfolios/{id}/document-upload        PDF -> AI reads holdings -> compared with DB
+#   2. GET   /portfolios/{id}/reconciliation/{doc}   compare again (live DB vs saved extraction)
+#   3. POST  /portfolios/{id}/apply-reconciliation   advisor approves the ticked rows
+# The AI never writes to holdings; only step 3 (a human click) does. See ai/statements.py.
+# =====================================================
+
+def describe_reconciliation(file_name, recon):
+    """One line for ai_runs.generated_summary (shown in Runs / Trace Explorer)."""
+    c = recon["counts"]
+    if recon["in_sync"]:
+        return f"Statement {file_name}: {c['MATCH']} holdings, all match the database."
+    return (f"Statement {file_name}: {c['CHANGED']} changed, {c['NEW']} new, "
+            f"{c['NOT_IN_STATEMENT']} missing from statement, {c['UNKNOWN_ASSET']} unknown, "
+            f"{c['MATCH']} matching.")
+
+
+def get_document(cur, portfolio_id, document_id):
+    """The document row + its latest extraction; 404 if it isn't this portfolio's."""
+    cur.execute("""
+        SELECT d.document_id, d.portfolio_id, d.file_name, d.processing_status,
+               d.upload_timestamp, d.run_id, d.applied_at, e.extracted_json, e.model_used
+        FROM uploaded_documents d
+        LEFT JOIN LATERAL (
+            SELECT extracted_json, model_used FROM document_extractions
+            WHERE document_id = d.document_id
+            ORDER BY extraction_id DESC LIMIT 1
+        ) e ON TRUE
+        WHERE d.document_id = %s AND d.portfolio_id = %s;
+    """, (document_id, portfolio_id))
+    doc = cur.fetchone()
+    if not doc:
+        raise HTTPException(status_code=404, detail=f"Document {document_id} not found for this portfolio")
+    return doc
+
+
+@app.post("/portfolios/{portfolio_id}/document-upload")
+def upload_document(portfolio_id: int, file: UploadFile = File(...)):
+    """
+    Reads a portfolio statement PDF with the AI and compares it with the holdings table.
+    Saves: uploaded_documents + document_extractions + one ai_runs row (run_type DOCUMENT)
+    with its steps in trace_events. Holdings are NOT changed here.
+    """
+    file_name = (file.filename or "statement.pdf")[:255]
+
+    # Portfolio must exist (checked before spending any AI calls)
+    conn = get_db_connection()
+    cur = conn.cursor()
+    cur.execute("SELECT 1 FROM portfolios WHERE portfolio_id = %s;", (portfolio_id,))
+    found = cur.fetchone()
+    cur.close()
+    conn.close()
+    if not found:
+        raise HTTPException(status_code=404, detail="Portfolio not found")
+
+    run_start = time.perf_counter()
+    stages = []
+
+    # ---------- Step 1: PDF_TEXT_EXTRACTION (no AI) ----------
+    step_start, started_at = time.perf_counter(), datetime.now()
+    try:
+        document_text = extract_pdf_text(file.file.read())
+    except StatementError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    stages.append(("PDF_TEXT_EXTRACTION", started_at, elapsed_ms(step_start)))
+
+    # ---------- Step 2: AI_INFERENCE (LLM reads the holdings, traced in MLflow) ----------
+    step_start, started_at = time.perf_counter(), datetime.now()
+    try:
+        ai = run_statement_extraction(document_text, portfolio_id, file_name)
+    except InsightAgentError as e:
+        stages.append(("AI_INFERENCE", started_at, elapsed_ms(step_start), "FAILED"))
+        conn = get_db_connection()
+        cur = conn.cursor()
+        try:
+            run_id = save_failed_run(cur, portfolio_id, e.error_type, elapsed_ms(run_start),
+                                     e.mlflow_trace_id, stages)
+            cur.execute("""
+                UPDATE ai_runs SET run_type = 'DOCUMENT', user_question = %s, prompt_version = %s
+                WHERE run_id = %s;
+            """, (f"📎 {file_name}", EXTRACTION_PROMPT_VERSION, run_id))
+            cur.execute("""
+                INSERT INTO uploaded_documents (portfolio_id, file_name, processing_status, run_id)
+                VALUES (%s, %s, 'FAILED', %s);
+            """, (portfolio_id, file_name, run_id))
+            conn.commit()
+        finally:
+            cur.close()
+            conn.close()
+        tag_trace(e.mlflow_trace_id, run_id=run_id)
+        raise HTTPException(
+            status_code=502,
+            detail=f"Could not read the statement ({e.error_type}). Run {run_id} was saved as FAILED.",
+        )
+    stages.append(("AI_INFERENCE", started_at, elapsed_ms(step_start)))
+
+    if not ai["holdings"]:
+        raise HTTPException(status_code=422, detail="The AI found no holdings in this statement")
+
+    conn = get_db_connection()
+    cur = conn.cursor()
+    try:
+        # ---------- Step 3: RECONCILIATION (statement vs database, no AI) ----------
+        step_start, started_at = time.perf_counter(), datetime.now()
+        recon = reconcile(cur, portfolio_id, ai["holdings"])
+        stages.append(("RECONCILIATION", started_at, elapsed_ms(step_start)))
+
+        # ---------- Save the run, the document and the extraction together ----------
+        latency_ms = elapsed_ms(run_start)
+        cur.execute("""
+            INSERT INTO ai_runs (
+                portfolio_id, trace_id, model_id, prompt_version, status, latency_ms,
+                token_usage, error_type, generated_summary, mlflow_trace_id, run_type, user_question
+            )
+            VALUES (%s, %s, %s, %s, 'SUCCESS', %s, %s, NULL, %s, %s, 'DOCUMENT', %s)
+            RETURNING run_id, trace_id, created_at;
+        """, (portfolio_id, str(uuid.uuid4()), ai["model_id"], ai["prompt_version"], latency_ms,
+              ai["token_usage"], describe_reconciliation(file_name, recon), ai["mlflow_trace_id"],
+              f"📎 {file_name}"))
+        run = cur.fetchone()
+        save_trace_events(cur, run["run_id"], stages)
+
+        cur.execute("""
+            INSERT INTO uploaded_documents (portfolio_id, file_name, processing_status, run_id)
+            VALUES (%s, %s, 'PROCESSED', %s)
+            RETURNING document_id, upload_timestamp;
+        """, (portfolio_id, file_name, run["run_id"]))
+        doc = cur.fetchone()
+
+        cur.execute("""
+            INSERT INTO document_extractions (document_id, extracted_json, model_used)
+            VALUES (%s, %s, %s);
+        """, (doc["document_id"], Json(ai["holdings"]), ai["model_id"]))
+
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        cur.close()
+        conn.close()
+
+    tag_trace(ai["mlflow_trace_id"], run_id=run["run_id"], document_id=doc["document_id"])
+
+    return {
+        "document_id": doc["document_id"],
+        "portfolio_id": portfolio_id,
+        "file_name": file_name,
+        "processing_status": "PROCESSED",
+        "extracted_holdings": ai["holdings"],
+        "reconciliation": recon,
+        "run_id": run["run_id"],
+        "trace_id": run["trace_id"],
+        "model_id": ai["model_id"],
+        "latency_ms": latency_ms,
+        "token_usage": ai["token_usage"],
+        "mlflow_url": mlflow_trace_url(ai["mlflow_trace_id"]),
+        "created_at": run["created_at"],
+    }
+
+
+@app.get("/portfolios/{portfolio_id}/reconciliation/{document_id}")
+def get_reconciliation(portfolio_id: int, document_id: int):
+    """Compare a saved extraction with the holdings table AS IT IS NOW."""
+    conn = get_db_connection()
+    cur = conn.cursor()
+    try:
+        doc = get_document(cur, portfolio_id, document_id)
+        if doc["extracted_json"] is None:
+            raise HTTPException(status_code=409, detail="This document has no extraction (processing failed)")
+        recon = reconcile(cur, portfolio_id, doc["extracted_json"])
+    finally:
+        cur.close()
+        conn.close()
+
+    return {
+        "document_id": document_id,
+        "portfolio_id": portfolio_id,
+        "file_name": doc["file_name"],
+        "processing_status": doc["processing_status"],
+        "applied_at": doc["applied_at"],
+        "extracted_holdings": doc["extracted_json"],
+        "reconciliation": recon,
+    }
+
+
+@app.post("/portfolios/{portfolio_id}/apply-reconciliation")
+def apply_reconciliation(portfolio_id: int, payload: ApplyReconciliationRequest):
+    """
+    Sets the ticked holdings to the statement's units, in one database transaction:
+      - CHANGED / NEW      -> holding set to the statement units (created if new)
+      - NOT_IN_STATEMENT   -> holding removed
+      - MATCH / UNKNOWN    -> skipped
+    Every change is written to audit_events; the document is marked APPLIED.
+    """
+    selected = {s.strip().upper() for s in payload.symbols}
+
+    conn = get_db_connection()
+    cur = conn.cursor()
+    try:
+        cur.execute("SELECT owner_code FROM portfolios WHERE portfolio_id = %s;", (portfolio_id,))
+        portfolio = cur.fetchone()
+        if not portfolio:
+            raise HTTPException(status_code=404, detail="Portfolio not found")
+
+        doc = get_document(cur, portfolio_id, payload.document_id)
+        if doc["extracted_json"] is None:
+            raise HTTPException(status_code=409, detail="This document has no extraction (processing failed)")
+
+        # Lock this portfolio's holdings so a trade can't change them mid-reconciliation
+        cur.execute("SELECT 1 FROM holdings WHERE portfolio_id = %s FOR UPDATE;", (portfolio_id,))
+        recon = reconcile(cur, portfolio_id, doc["extracted_json"])
+
+        applied, skipped = [], []
+        for row in recon["rows"]:
+            if row["symbol"] not in selected:
+                continue
+            if row["status"] in ("MATCH", "UNKNOWN_ASSET"):
+                skipped.append({"symbol": row["symbol"], "reason": row["status"]})
+                continue
+
+            new_units = row["statement_units"]
+            if new_units <= 0:
+                cur.execute("DELETE FROM holdings WHERE portfolio_id = %s AND asset_id = %s;",
+                            (portfolio_id, row["asset_id"]))
+            else:
+                cur.execute("""
+                    INSERT INTO holdings (portfolio_id, asset_id, units)
+                    VALUES (%s, %s, %s)
+                    ON CONFLICT (portfolio_id, asset_id) DO UPDATE
+                        SET units = EXCLUDED.units, updated_at = CURRENT_TIMESTAMP;
+                """, (portfolio_id, row["asset_id"], new_units))
+
+            cur.execute("""
+                INSERT INTO audit_events (actor_code, entity_type, entity_id, action)
+                VALUES (%s, 'DOCUMENT', %s, %s);
+            """, (portfolio["owner_code"], payload.document_id,
+                  f"RECONCILE {row['symbol']} {row['db_units']:g} -> {new_units:g}"[:100]))
+            applied.append({k: row[k] for k in ("symbol", "db_units", "statement_units", "difference", "status")})
+
+        unmatched = selected - {r["symbol"] for r in recon["rows"]}
+        skipped += [{"symbol": s, "reason": "NOT_IN_DOCUMENT"} for s in sorted(unmatched)]
+
+        if applied:
+            cur.execute("""
+                UPDATE uploaded_documents
+                SET processing_status = 'APPLIED', applied_at = CURRENT_TIMESTAMP
+                WHERE document_id = %s;
+            """, (payload.document_id,))
+
+        after = reconcile(cur, portfolio_id, doc["extracted_json"])
+        conn.commit()
+
+    except Exception:
+        conn.rollback()
+        raise
+
+    finally:
+        cur.close()
+        conn.close()
+
+    return {
+        "document_id": payload.document_id,
+        "portfolio_id": portfolio_id,
+        "applied": applied,
+        "skipped": skipped,
+        "message": f"{len(applied)} holding(s) updated from the statement" if applied else "Nothing to update",
+        "reconciliation": after,     # fresh comparison, so the chat card can redraw
     }
 
 # =====================================================
@@ -633,6 +1163,8 @@ def get_runs():
             latency_ms,
             error_type,
             mlflow_trace_id,
+            run_type,
+            user_question,
             created_at
 
         FROM ai_runs
@@ -668,6 +1200,8 @@ def get_trace_events(run_id: int):
             latency_ms,
             error_type,
             mlflow_trace_id,
+            run_type,
+            user_question,
             created_at
         FROM ai_runs
         WHERE run_id = %s;
@@ -699,7 +1233,12 @@ def get_trace_events(run_id: int):
     conn.close()
 
     # Run details + its steps in one object (+ link to the same run in the MLflow UI)
-    return {**run, "mlflow_url": mlflow_trace_url(run["mlflow_trace_id"]), "stages": stages}
+    return {
+        **run,
+        "mlflow_url": mlflow_trace_url(run["mlflow_trace_id"]),
+        "stages": stages,                                     # coarse steps (Postgres)
+        "agent_steps": mlflow_steps(run["mlflow_trace_id"]),  # every model + tool call (MLflow)
+    }
 # =====================================================
 # FEEDBACK
 # =====================================================

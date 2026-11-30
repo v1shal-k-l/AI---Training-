@@ -117,20 +117,31 @@ MLFLOW_UI_URL=http://localhost:5000      # used to build the "Open in MLflow" li
 **Option A – pgAdmin**
 1. Right-click *Databases* → *Create* → name it `wealth_observability_db`.
 2. Open the *Query Tool* on that database and run `db.sql` **from the first `CREATE TABLE` line onwards**. Skip the `CREATE DATABASE` block at the top.
+3. In the same Query Tool, run `Backend/migrations/002_ai_hero.sql`, then `Backend/migrations/003_document_reconciliation.sql`.
 
 **Option B – psql**
 ```powershell
 psql -U postgres -c "CREATE DATABASE wealth_observability_db;"
 psql -U postgres -d wealth_observability_db -f Backend/db.sql
+psql -U postgres -d wealth_observability_db -f Backend/migrations/002_ai_hero.sql
+psql -U postgres -d wealth_observability_db -f Backend/migrations/003_document_reconciliation.sql
 ```
 The `CREATE DATABASE` statement inside the file will fail because the database already exists. You can ignore that error; the tables and data are still created.
 
 > The `CREATE DATABASE` block in `db.sql` uses the Windows locale `English_India.1252`. That's another reason to create the database yourself as shown above.
 
-**Already have the database from an older version?** Add the new column once:
+**Already have the database from an older version?** Run these once (all are safe to run again):
 ```sql
 ALTER TABLE ai_runs ADD COLUMN IF NOT EXISTS mlflow_trace_id VARCHAR(64);
 ```
+```powershell
+psql -U postgres -d wealth_observability_db -f Backend/migrations/002_ai_hero.sql
+psql -U postgres -d wealth_observability_db -f Backend/migrations/003_document_reconciliation.sql
+```
+
+`002_ai_hero.sql` is needed by the **AI Committee** and **Ask AI**. It adds the `run_type` and `user_question` columns to `ai_runs`, makes `portfolio_id` optional (a Copilot question can cover all portfolios), adds 4 assets from new sectors, adds demo portfolio 4 (*Retirement Income*, labelled Conservative but about 60% tech), and spreads the sample transactions over May–Sept 2026. It never deletes anything.
+
+`003_document_reconciliation.sql` is needed by the **📎 statement upload** in Ask AI. It adds `uploaded_documents` and `document_extractions`. Press 📎 in the Ask AI panel and pick a statement PDF, then choose whether to create a new portfolio or use an existing one. Creating a portfolio asks for its name (USD currency and the demo owner code `USR001` are used by default). The AI reads the holdings (saved as a `DOCUMENT` run in `ai_runs`, traced in MLflow), the panel shows statement units vs database units, and only the rows you tick and **Apply** change `holdings` (each change is logged in `audit_events`).
 
 ---
 
@@ -233,6 +244,7 @@ The scorecard prints in the terminal. In MLflow, open **wealth-insights → Eval
 | Insight fails with `RATE_LIMIT` | Free-key limit reached; wait a minute |
 | Backend can't connect to DB | Check the `DB_*` values in `.env` and that Postgres is running |
 | `column "mlflow_trace_id" does not exist` | Run the `ALTER TABLE` from step 5 |
+| `column "run_type" does not exist` / AI Committee or Ask AI fails | Run `Backend/migrations/002_ai_hero.sql` (step 5) |
 | MLflow UI is empty | Start it **from `Backend/`** with `--backend-store-uri sqlite:///mlflow.db`, then pick experiment **wealth-insights** |
 | "Open in MLflow" page doesn't load | Start the MLflow UI (Terminal 2), or fix `MLFLOW_UI_URL` |
 | "No MLflow trace" badge | The run was created before tracing was added; generate a new insight |

@@ -6,6 +6,7 @@ import InsightsPage from './pages/InsightsPage'
 import DashboardPage from './pages/DashboardPage'
 import TraceExplorer from './pages/TraceExplorer'
 import FeedbackPage from './pages/FeedbackPage'
+import CopilotPanel from './components/CopilotPanel'
 
 
 // Starting theme: the user's last choice, otherwise their OS setting
@@ -40,7 +41,7 @@ function App() {
                      borderBottom: '1px solid #e2e8f0' }}>
         <NavLink to="/">Portfolio</NavLink>
         <NavLink to="/holdings">Holdings</NavLink>
-        <NavLink to="/insights">AI Insights</NavLink>
+        <NavLink to="/insights">AI Committee</NavLink>
         <NavLink to="/dashboard">Observability</NavLink>
         <NavLink to="/trace">Trace Explorer</NavLink>
         <NavLink to="/feedback">Feedback</NavLink>
@@ -64,6 +65,9 @@ function App() {
           <Route path="/trace/:runId?" element={<TraceExplorer />} />
         </Routes>
       </main>
+
+      {/* ✨ Ask AI — on every page; inside the router so it can read the URL and link to traces */}
+      <CopilotPanel />
     </BrowserRouter>
   )
 }

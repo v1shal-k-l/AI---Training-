@@ -39,6 +39,14 @@ export async function getPortfolios() {
   return apiFetch('/portfolios')
 }
 
+export async function createPortfolio(portfolioName) {
+  return apiFetch('/portfolios', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ portfolio_name: portfolioName })
+  })
+}
+
 export async function getHoldings(portfolioId) {
   if (MOCK.holdings) {
     const res = await fetch('/mock/holdings.json')
@@ -169,4 +177,53 @@ export async function getFeedback() {
   }
   // Backend returns exactly the fields the pages use — no conversion needed
   return apiFetch('/feedback')
+}
+
+// Run the AI Committee on one portfolio (AI Insights page). Takes ~20 seconds.
+// Returns { run_id, analyst, risk, memo, draft_memo, revised, approved, compliance,
+//           stages, review_status, latency_ms, token_usage, model_id, ... }
+export async function runCommittee(portfolioId) {
+  return apiFetch(`/portfolios/${portfolioId}/committee`, { method: 'POST' })
+}
+
+// 📎 Upload a portfolio statement PDF (Ask AI panel). The AI reads the holdings and the
+// backend compares them with the database — nothing is changed yet.
+// Returns { document_id, file_name, extracted_holdings, reconciliation: { rows, counts, in_sync },
+//           run_id, latency_ms, token_usage, model_id, mlflow_url, ... }
+export async function uploadStatement(portfolioId, file) {
+  const form = new FormData()
+  form.append('file', file)
+  // No Content-Type header: the browser sets multipart/form-data with the boundary
+  return apiFetch(`/portfolios/${portfolioId}/document-upload`, { method: 'POST', body: form })
+}
+
+// Compare a saved statement with the holdings as they are now
+export async function getReconciliation(portfolioId, documentId) {
+  return apiFetch(`/portfolios/${portfolioId}/reconciliation/${documentId}`)
+}
+
+// Apply the ticked rows. Only symbols are sent — the backend takes the units from the saved
+// extraction. Returns { applied, skipped, message, reconciliation }
+export async function applyReconciliation(portfolioId, documentId, symbols) {
+  return apiFetch(`/portfolios/${portfolioId}/apply-reconciliation`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ document_id: documentId, symbols })
+  })
+}
+
+// Ask the read-only AI agent a question (✨ Ask AI panel).
+// portfolioId = the portfolio on screen, if any, so "my portfolio" means that one.
+// history = earlier chat [{ role: 'user' | 'assistant', content }], oldest first — the agent's memory.
+// Returns { run_id, answer, tools_called, latency_ms, token_usage, model_id, mlflow_url, ... }
+export async function askCopilot(question, portfolioId = null, history = []) {
+  return apiFetch('/copilot/ask', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      question,
+      portfolio_id: portfolioId ? Number(portfolioId) : null,
+      history
+    })
+  })
 }
