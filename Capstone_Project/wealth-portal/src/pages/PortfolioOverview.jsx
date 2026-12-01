@@ -30,7 +30,8 @@ const money = v => `$${Number(v).toLocaleString()}`
 const percent = v => `${v}%`
 
 
-function PortfolioOverview() {
+function PortfolioOverview({ user }) {
+  const isAdmin = user?.role === 'ADMIN'
   const [portfolios, setPortfolios] = useState([])
   const [selectedId, setSelectedId] = useState('')
   //  ↑ portfolio picked in the dropdown ('' = nothing picked yet)
@@ -82,7 +83,13 @@ function PortfolioOverview() {
 
   return (
     <div>
-      <h1>Portfolios</h1>
+      <h1>{isAdmin ? 'All Portfolios' : 'My Portfolios'}</h1>
+
+      {!isAdmin && portfolios.length === 0 && (
+        <p className="empty-hint">
+          No portfolios are assigned to you yet. Ask an admin to assign some on the Assignments page.
+        </p>
+      )}
 
       {/* --- Portfolio dropdown --- */}
       <label className="field-label" htmlFor="portfolio-select">
@@ -98,14 +105,15 @@ function PortfolioOverview() {
         {portfolios.map(p => (
           <option key={p.portfolio_id} value={p.portfolio_id}>
             {p.portfolio_name} — {p.investment_style} · {p.base_currency}
+            {isAdmin && ` · ${p.analyst_name ?? 'unassigned'}`}
           </option>
         ))}
       </select>
 
       {/* Hint before anything is picked */}
-      {!selected && (
+      {!selected && portfolios.length > 0 && (
         <p className="empty-hint">
-          Choose one of your {portfolios.length} portfolios to see its holdings and asset allocation.
+          Choose one of {isAdmin ? 'the' : 'your'} {portfolios.length} portfolios to see its holdings and asset allocation.
         </p>
       )}
 
@@ -118,6 +126,7 @@ function PortfolioOverview() {
               <span className="chip">{selected.investment_style}</span>
               <span className="chip">{selected.base_currency}</span>
               <span>Owner: {selected.owner_code}</span>
+              <span>Analyst: {selected.analyst_name ?? 'unassigned'}</span>
               <span>Since {new Date(selected.created_at).toLocaleDateString()}</span>
             </div>
           </div>

@@ -1221,6 +1221,159 @@ label {
   transform: none;
 }
 
+/* ---------- 📎 Statement upload + reconciliation card ---------- */
+.copilot-attach {
+  align-self: stretch;
+  width: 40px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+  font-size: 18px;
+  cursor: pointer;
+}
+.copilot-attach:hover:not(:disabled) { border-color: var(--accent); }
+.copilot-upload-hint {
+  font-size: 13px !important;
+}
+.copilot-portfolio-pick {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 8px;
+}
+.copilot-portfolio-pick button {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  text-align: left;
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+  color: var(--text);
+  font-size: 13px;
+  cursor: pointer;
+}
+.copilot-portfolio-pick button span {
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--muted);
+}
+.copilot-portfolio-pick button:hover:not(:disabled) {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.copilot-portfolio-pick button:disabled { opacity: 0.5; cursor: default; }
+.copilot-portfolio-create {
+  display: flex;
+  gap: 8px;
+  margin-top: 8px;
+}
+.copilot-portfolio-create input {
+  min-width: 0;
+  flex: 1;
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+}
+.copilot-portfolio-create button {
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+  color: var(--text);
+  cursor: pointer;
+}
+.copilot-portfolio-create button:hover:not(:disabled) {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.copilot-portfolio-create button:disabled { opacity: 0.5; cursor: default; }
+.copilot-upload-empty {
+  margin: 0;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.recon-card { max-width: 100%; width: 100%; }
+.recon-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px;
+  word-break: break-all;
+}
+.recon-doc {
+  font-size: 12px;
+  color: var(--muted);
+  font-family: ui-monospace, 'Cascadia Code', Consolas, monospace;
+}
+.recon-summary {
+  margin: 4px 0 8px;
+  font-size: 13px;
+  color: var(--muted);
+}
+.recon-table-wrap { overflow-x: auto; }
+.recon-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+.recon-table th,
+.recon-table td {
+  padding: 5px 6px;
+  border-bottom: 1px solid var(--border);
+  text-align: left;
+  white-space: nowrap;
+}
+.recon-table th {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  color: var(--muted);
+  font-weight: 600;
+}
+.recon-table .num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.recon-symbol { font-weight: 700; }
+.recon-badge {
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  background: var(--surface-2);
+  color: var(--muted);
+}
+.recon-changed .recon-badge { background: #feebc8; color: #9c4221; }
+.recon-new .recon-badge     { background: #c6f6d5; color: #22543d; }
+.recon-missing .recon-badge { background: #fed7d7; color: #9b2c2c; }
+.recon-unknown .recon-badge { background: #e2e8f0; color: #4a5568; }
+.recon-match                { opacity: 0.6; }
+.recon-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin-top: 10px;
+}
+.recon-actions button:disabled { opacity: 0.5; cursor: not-allowed; }
+.recon-hint { font-size: 12px; color: var(--muted); }
+.recon-result,
+.recon-error {
+  margin-top: 8px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  font-size: 13px;
+}
+.recon-result { background: #c6f6d5; color: #22543d; }
+.recon-result a { color: inherit; font-weight: 600; }
+.recon-error  { background: #fed7d7; color: #9b2c2c; }
+
 /* ==========================================================
    🏛️ AI Committee (AI Insights page)
    ========================================================== */
@@ -1411,4 +1564,298 @@ button.btn-primary:disabled {
 @media (prefers-reduced-motion: reduce) {
   .committee-card, .committee-card.is-working, .committee-skeleton i { animation: none; }
   .copilot-fab, .copilot-panel, .copilot-dots i { animation: none; }
+}
+
+/* ==========================================================
+   🔐 Login page (entry page) + signed-in user in the navbar
+   + admin Assignments page. Colors come from the tokens at the
+   top of the file, so dark mode works automatically.
+   ========================================================== */
+
+.login-screen {
+  min-height: 100vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 32px 16px;
+  background:
+    radial-gradient(1200px 600px at 10% -10%, rgba(66, 153, 225, 0.18), transparent 60%),
+    radial-gradient(900px 500px at 110% 110%, rgba(128, 90, 213, 0.18), transparent 60%),
+    var(--bg);
+}
+
+.login-theme-toggle {
+  position: fixed;
+  top: 16px;
+  right: 16px;
+}
+
+.login-card {
+  display: grid;
+  grid-template-columns: 1fr 1.1fr;
+  width: 100%;
+  max-width: 920px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 18px;
+  box-shadow: var(--shadow-md);
+  overflow: hidden;
+}
+
+.login-brand {
+  padding: 44px 40px;
+  color: #fff;
+  background: linear-gradient(150deg, #2b6cb0 0%, #553c9a 100%);
+  display: flex;
+  flex-direction: column;
+}
+
+.login-logo {
+  font-family: var(--font-heading);
+  font-weight: 800;
+  font-size: 20px;
+  letter-spacing: -0.3px;
+}
+
+.login-tagline {
+  margin: 36px 0 20px;
+  font-family: var(--font-heading);
+  font-size: 28px;
+  line-height: 1.25;
+  font-weight: 800;
+  color: #fff;
+  background: none;
+  -webkit-text-fill-color: #fff;
+}
+.login-tagline::after { display: none; }
+
+.login-features {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  display: grid;
+  gap: 12px;
+  font-size: 14.5px;
+  color: rgba(255, 255, 255, 0.92);
+}
+.login-features li { display: flex; gap: 10px; align-items: flex-start; }
+.login-features span { width: 22px; flex-shrink: 0; }
+
+.login-disclaimer {
+  margin: auto 0 0;
+  padding-top: 32px;
+  font-size: 12.5px;
+  color: rgba(255, 255, 255, 0.7);
+}
+
+.login-form-side { padding: 44px 40px; }
+
+.login-title {
+  margin: 0 0 4px;
+  font-size: 28px;
+}
+.login-title::after { display: none; }
+
+.login-subtitle { margin: 0 0 24px; color: var(--muted); font-size: 14px; }
+
+.login-form { display: flex; flex-direction: column; }
+.login-form .field-label { margin-top: 14px; }
+
+.login-input {
+  width: 100%;
+  padding: 11px 14px;
+  font: inherit;
+  font-size: 15px;
+  color: var(--text-strong);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  transition: border-color 0.15s, box-shadow 0.15s;
+}
+.login-input:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.login-password-row { position: relative; }
+.login-password-row .login-input { padding-right: 68px; }
+.login-show-btn {
+  position: absolute;
+  right: 6px;
+  top: 50%;
+  transform: translateY(-50%);
+  padding: 5px 10px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--accent);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.login-show-btn:hover { background: var(--accent-soft); }
+
+.login-submit {
+  justify-content: center;
+  margin-top: 22px;
+  padding: 12px 18px;
+  font-size: 15px;
+}
+
+.login-error,
+.login-notice,
+.assign-message {
+  margin-top: 16px;
+  padding: 10px 14px;
+  border-radius: 10px;
+  font-size: 14px;
+}
+.login-error {
+  background: rgba(229, 62, 62, 0.1);
+  border: 1px solid rgba(229, 62, 62, 0.35);
+  color: #c53030;
+}
+.login-notice,
+.assign-message {
+  background: var(--accent-soft);
+  border: 1px solid var(--border);
+  color: var(--accent);
+}
+[data-theme="dark"] .login-error { color: #feb2b2; }
+
+.login-demo {
+  margin-top: 28px;
+  padding-top: 20px;
+  border-top: 1px solid var(--border);
+}
+.login-demo-title {
+  margin-bottom: 10px;
+  font-size: 12px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.6px;
+  color: var(--muted);
+}
+.login-demo-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+.login-demo-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 9px 12px;
+  text-align: left;
+  font: inherit;
+  color: var(--text-strong);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  cursor: pointer;
+  transition: border-color 0.15s, transform 0.12s;
+}
+.login-demo-btn strong { font-size: 13.5px; }
+.login-demo-btn span { font-size: 12px; color: var(--muted); }
+.login-demo-btn:hover { border-color: var(--accent); transform: translateY(-1px); }
+.login-demo-btn.selected { border-color: var(--accent); background: var(--accent-soft); }
+
+@media (max-width: 760px) {
+  .login-card { grid-template-columns: 1fr; }
+  .login-brand { padding: 28px 24px; }
+  .login-tagline { margin: 16px 0 14px; font-size: 22px; }
+  .login-disclaimer { padding-top: 16px; }
+  .login-form-side { padding: 28px 24px; }
+}
+
+/* ---------- Signed-in user (navbar) ---------- */
+.nav-user {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding-left: 12px;
+  border-left: 1px solid var(--border);
+}
+.nav-avatar {
+  display: inline-grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  background: var(--accent-gradient);
+  color: #fff;
+  font-size: 13px;
+  font-weight: 700;
+}
+.nav-user-text { display: flex; flex-direction: column; line-height: 1.2; }
+.nav-user-name { font-size: 13.5px; font-weight: 600; color: var(--text-strong); }
+.nav-role { font-size: 12px; color: var(--muted); }
+.nav-role.admin { color: #805ad5; font-weight: 600; }
+[data-theme="dark"] .nav-role.admin { color: #b794f4; }
+.nav-logout {
+  padding: 7px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.nav-logout:hover { border-color: #e53e3e; color: #e53e3e; }
+
+/* Assignments — people icon */
+nav a[href="/assignments"] {
+  --icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2'/%3E%3Ccircle cx='9' cy='7' r='4'/%3E%3Cpath d='M22 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75'/%3E%3C/svg%3E");
+}
+
+/* ---------- Assignments page ---------- */
+.assign-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+}
+.assign-toolbar .empty-hint { flex: 1 1 420px; }
+.assign-message { margin: 0 0 16px; }
+
+.assign-bar {
+  margin-top: 10px;
+  height: 6px;
+  border-radius: 3px;
+  background: var(--surface-2);
+  overflow: hidden;
+}
+.assign-bar > div {
+  height: 100%;
+  border-radius: 3px;
+  background: var(--accent-gradient);
+  transition: width 0.4s ease;
+}
+
+.assign-select {
+  padding: 6px 10px;
+  font: inherit;
+  font-size: 14px;
+  color: var(--text-strong);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  min-width: 170px;
+}
+
+.assign-row-changed td { animation: assign-flash 1.6s ease; }
+@keyframes assign-flash {
+  from { background: var(--accent-soft); }
+  to   { background: transparent; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .assign-row-changed td, .assign-bar > div { animation: none; transition: none; }
 }

@@ -94,6 +94,10 @@ DB_PASSWORD=your_postgres_password
 
 # AI model (Goedel, OpenAI-compatible)
 GOEDEL_API_KEY=your_goedel_key
+
+# Login tokens - any long random string. Make one with:
+#   python -c "import secrets; print(secrets.token_urlsafe(48))"
+AUTH_SECRET=your_long_random_string
 ```
 
 Optional settings. The defaults below are used when you leave them out:
@@ -104,7 +108,10 @@ AI_MODEL_ID=deepseek/deepseek-v4.1-flash
 MLFLOW_TRACKING_URI=sqlite:///<full path to Backend>/mlflow.db
 MLFLOW_EXPERIMENT=wealth-insights
 MLFLOW_UI_URL=http://localhost:5000      # used to build the "Open in MLflow" links
+AUTH_TOKEN_TTL_HOURS=12                  # how long a login lasts
 ```
+
+> Without `AUTH_SECRET` the backend makes a random one at start-up, so everyone is signed out whenever it restarts.
 
 > The free Goedel key allows about 2 parallel requests and 60 requests per minute, and **keeps your prompts**. That's fine here because all portfolio data is synthetic.
 
@@ -117,27 +124,42 @@ MLFLOW_UI_URL=http://localhost:5000      # used to build the "Open in MLflow" li
 **Option A – pgAdmin**
 1. Right-click *Databases* → *Create* → name it `wealth_observability_db`.
 2. Open the *Query Tool* on that database and run `db.sql` **from the first `CREATE TABLE` line onwards**. Skip the `CREATE DATABASE` block at the top.
-3. In the same Query Tool, run `Backend/migrations/002_ai_hero.sql`.
+3. In the same Query Tool, run `Backend/migrations/002_ai_hero.sql`, then `Backend/migrations/003_document_reconciliation.sql`, then `Backend/migrations/004_auth_and_assignments.sql`.
 
 **Option B – psql**
 ```powershell
 psql -U postgres -c "CREATE DATABASE wealth_observability_db;"
 psql -U postgres -d wealth_observability_db -f Backend/db.sql
 psql -U postgres -d wealth_observability_db -f Backend/migrations/002_ai_hero.sql
+psql -U postgres -d wealth_observability_db -f Backend/migrations/003_document_reconciliation.sql
+psql -U postgres -d wealth_observability_db -f Backend/migrations/004_auth_and_assignments.sql
 ```
 The `CREATE DATABASE` statement inside the file will fail because the database already exists. You can ignore that error; the tables and data are still created.
 
 > The `CREATE DATABASE` block in `db.sql` uses the Windows locale `English_India.1252`. That's another reason to create the database yourself as shown above.
 
-**Already have the database from an older version?** Run these once (both are safe to run again):
+**Already have the database from an older version?** Run these once (all are safe to run again):
 ```sql
 ALTER TABLE ai_runs ADD COLUMN IF NOT EXISTS mlflow_trace_id VARCHAR(64);
 ```
 ```powershell
 psql -U postgres -d wealth_observability_db -f Backend/migrations/002_ai_hero.sql
+psql -U postgres -d wealth_observability_db -f Backend/migrations/003_document_reconciliation.sql
+psql -U postgres -d wealth_observability_db -f Backend/migrations/004_auth_and_assignments.sql
 ```
 
 `002_ai_hero.sql` is needed by the **AI Committee** and **Ask AI**. It adds the `run_type` and `user_question` columns to `ai_runs`, makes `portfolio_id` optional (a Copilot question can cover all portfolios), adds 4 assets from new sectors, adds demo portfolio 4 (*Retirement Income*, labelled Conservative but about 60% tech), and spreads the sample transactions over May–Sept 2026. It never deletes anything.
+
+`003_document_reconciliation.sql` is needed by the **📎 statement upload** in Ask AI. It adds `uploaded_documents` and `document_extractions`. Press 📎 in the Ask AI panel and pick a statement PDF, then choose whether to create a new portfolio or use an existing one. Creating a portfolio asks for its name (USD currency and the demo owner code `USR001` are used by default). The AI reads the holdings (saved as a `DOCUMENT` run in `ai_runs`, traced in MLflow), the panel shows statement units vs database units, and only the rows you tick and **Apply** change `holdings` (each change is logged in `audit_events`).
+
+`004_auth_and_assignments.sql` is needed by the **🔐 login page**. It enables the `pgcrypto` extension, adds `app_users` (passwords stored as bcrypt hashes) and `portfolio_assignments`, and **randomly** deals every portfolio out to the analysts, evenly, like cards. It also adds `ai_runs.requested_by` (who asked for each AI run). Demo logins:
+
+| Username | Password | Role | Sees |
+|---|---|---|---|
+| `admin` | `admin123` | Admin | Every portfolio, plus the **Assignments** page |
+| `analyst1` / `analyst2` / `analyst3` | `analyst123` | Analyst | Only the portfolios assigned to them |
+
+> Change these passwords before using the app with anything real: `UPDATE app_users SET password_hash = crypt('new-password', gen_salt('bf')) WHERE username = 'admin';`
 
 ---
 
@@ -167,11 +189,24 @@ cd wealth-portal
 npm install          # first time only
 npm run dev
 ```
-Check: open http://localhost:5173.
+Check: open http://localhost:5173. The **Sign in** page opens first; click one of the demo accounts to fill it in.
 
 ---
 
 ## 7. See it working end to end
+
+### Who sees what (login + portfolio assignments)
+
+- **Analyst:** the Portfolio, Holdings, AI Committee, Observability, Trace Explorer and Feedback pages show only that analyst's portfolios and AI runs. Ask AI can't read other portfolios either. The AI tools are limited to the analyst's portfolios (`ai/tools.py` → `portfolio_scope`). If an analyst opens another analyst's portfolio, trace or feedback, the backend answers **403**.
+- **Admin:** sees everything. **Assignments** page:
+  - **🎲 Redistribute randomly** shuffles every portfolio and deals them out evenly across the active analysts.
+  - The dropdown on each row moves one portfolio to another analyst.
+  - Every change is logged in `audit_events`.
+- **New portfolios** (📎 statement upload → *create new*) go to the analyst who created them. If an admin creates one, it goes to a random analyst among those with the fewest portfolios.
+- Every endpoint except `/` and `/auth/login` needs `Authorization: Bearer <token>`. To try the APIs in Swagger (http://localhost:8000/docs):
+  1. Call `POST /auth/login`.
+  2. Copy the `access_token`.
+  3. Click **Authorize** and paste it in.
 
 1. In the React app, open **AI Insights**, choose a portfolio and click **Generate Insight**.
    - The backend runs the AI agent. The agent calls tools such as `calculate_allocation` and `check_concentration`, then writes a 3–5 sentence summary.
@@ -245,6 +280,9 @@ The scorecard prints in the terminal. In MLflow, open **wealth-insights → Eval
 | "Open in MLflow" page doesn't load | Start the MLflow UI (Terminal 2), or fix `MLFLOW_UI_URL` |
 | "No MLflow trace" badge | The run was created before tracing was added; generate a new insight |
 | `database is locked` (SQLite) | Close extra MLflow UI or eval processes that use `mlflow.db` |
+| `relation "app_users" does not exist` / login fails with 500 | Run `Backend/migrations/004_auth_and_assignments.sql` (step 5) |
+| Signed out after every backend restart | Set `AUTH_SECRET` in `Backend/.env` (step 4) |
+| Analyst sees no portfolios | None assigned yet: sign in as `admin` → **Assignments** → **Redistribute randomly** |
 | React shows network errors | Backend not running on port 8000 (`BASE_URL` in `wealth-portal/src/api/api.js`) |
 
 ---

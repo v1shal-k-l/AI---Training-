@@ -10,3 +10,11 @@ export const OPEN_COPILOT_EVENT = 'copilot:open-report'
 export function openCopilotWithReport(report) {
   window.dispatchEvent(new CustomEvent(OPEN_COPILOT_EVENT, { detail: report }))
 }
+
+// Sent after the 📎 statement reconciliation updates holdings, so an open
+// Holdings page can reload:  detail = { portfolioId }
+export const HOLDINGS_CHANGED_EVENT = 'wam:holdings-changed'
+
+export function notifyHoldingsChanged(portfolioId) {
+  window.dispatchEvent(new CustomEvent(HOLDINGS_CHANGED_EVENT, { detail: { portfolioId: String(portfolioId) } }))
+}

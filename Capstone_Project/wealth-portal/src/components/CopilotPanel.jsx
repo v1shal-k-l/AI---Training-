@@ -1,8 +1,9 @@
 import { useState, useEffect, useRef } from 'react'
 import { Link, useLocation } from 'react-router-dom'
 import ReactMarkdown from 'react-markdown'
-import { askCopilot } from '../api/api'
+import { askCopilot, createPortfolio, getPortfolios, uploadStatement } from '../api/api'
 import { OPEN_COPILOT_EVENT } from './copilotEvents'
+import ReconciliationCard from './ReconciliationCard'
 
 // Starter questions shown in an empty chat. The last one shows the agent refusing advice.
 const SUGGESTIONS = [
@@ -23,12 +24,36 @@ const REPORT_SUGGESTIONS = [
 // How many earlier messages are sent as memory (the backend also caps it at 6)
 const MEMORY_MESSAGES = 6
 
+// Starter questions after a 📎 statement has been read
+const STATEMENT_SUGGESTIONS = [
+  'Explain the differences in this statement.',
+  'What would the portfolio value change by if I apply these?',
+]
+
+// A read statement as text, so the agent can answer follow-ups ("why is AAPL different?")
+function statementMemory(m) {
+  const rows = m.reconciliation.rows
+    .map(r => `| ${r.symbol} | ${r.db_units ?? '—'} | ${r.statement_units} | ${r.difference ?? '—'} | ${r.status} |`)
+    .join('\n')
+  const applied = m.appliedSymbols?.length ? `\nThe advisor APPLIED these rows to the database: ${m.appliedSymbols.join(', ')}.` : ''
+  return (
+    `I read statement "${m.file_name}" (document D-${m.document_id}) for portfolio_id ${m.portfolio_id} ` +
+    `and compared it with the holdings table:\n\n| Symbol | Database units | Statement units | Difference | Status |\n` +
+    `|---|---|---|---|---|\n${rows}${applied}`
+  )
+}
+
 // Chat on screen → the agent's memory: [{ role: 'user' | 'assistant', content }], oldest first.
 // Error bubbles are left out — they never reached the agent.
 function toHistory(messages, limit) {
   return messages
-    .filter(m => m.role === 'user' || m.role === 'ai')
-    .map(m => ({ role: m.role === 'ai' ? 'assistant' : 'user', content: m.role === 'ai' ? m.answer : m.text }))
+    .filter(m => ['user', 'ai', 'upload', 'statement'].includes(m.role))
+    .map(m => {
+      if (m.role === 'ai') return { role: 'assistant', content: m.answer }
+      if (m.role === 'statement') return { role: 'assistant', content: statementMemory(m) }
+      if (m.role === 'upload') return { role: 'user', content: `I uploaded the portfolio statement "${m.text}".` }
+      return { role: 'user', content: m.text }
+    })
     .slice(-limit)
 }
 
@@ -61,7 +86,15 @@ function CopilotPanel() {
   //  ↑ { role: 'user', text } or { role: 'ai', ...backend response } or { role: 'error', text }
   const [input, setInput] = useState('')
   const [thinking, setThinking] = useState(false)
+  const [thinkingText, setThinkingText] = useState('')
   const [report, setReport] = useState(null)   // Committee report this chat is about (or null)
+  const fileRef = useRef(null)
+  // 📎 picked on a page without a portfolio: the file waits here while the chat asks which portfolio
+  const [pendingFile, setPendingFile] = useState(null)
+  const [portfolioList, setPortfolioList] = useState([])
+  const [pendingUploadChoice, setPendingUploadChoice] = useState(null)
+  const [newPortfolioName, setNewPortfolioName] = useState('')
+  const [creatingPortfolio, setCreatingPortfolio] = useState(false)
 
   const { pathname } = useLocation()
   // About a report? Then "my portfolio" is the report's portfolio, whatever page you're on
@@ -106,6 +139,7 @@ function CopilotPanel() {
       : toHistory(messages, MEMORY_MESSAGES)
     setMessages(prev => [...prev, { role: 'user', text: q }])
     setInput('')
+    setThinkingText('Agent is choosing tools and reading the data…')
     setThinking(true)
     try {
       const res = await askCopilot(q, portfolioId, history)
@@ -117,12 +151,135 @@ function CopilotPanel() {
     }
   }
 
+  // 📎 Statement PDF → choose a destination first, then extract holdings and reconcile.
+  const upload = async (file, targetId) => {
+    if (!file || thinking) return
+    if (!targetId) {
+      await askUploadDestination(file)
+      return
+    }
+    setPendingFile(null)
+    setPendingUploadChoice(null)
+    setMessages(prev => [...prev, { role: 'upload', text: `${file.name} → portfolio ${targetId}` }])
+    setThinkingText('Reading the statement and comparing it with the database…')
+    setThinking(true)
+    try {
+      const res = await uploadStatement(targetId, file)
+      // Guard: a response without the comparison (e.g. another server on port 8000)
+      // must show an error, not crash the whole page.
+      if (!Array.isArray(res?.reconciliation?.rows)) {
+        throw new Error('The server did not return a reconciliation. Is the capstone backend running on port 8000?')
+      }
+      setMessages(prev => [...prev, { role: 'statement', ...res }])
+    } catch (err) {
+      setMessages(prev => [...prev, { role: 'error', text: err.message }])
+    } finally {
+      setThinking(false)
+    }
+  }
+
+  // Ask whether this document belongs in a new or existing portfolio before uploading it.
+  const askUploadDestination = async (file) => {
+    if (!file || thinking) return
+    try {
+      const list = await getPortfolios()
+      setPortfolioList(list)
+      setPendingFile(file)
+      setPendingUploadChoice(null)
+      setNewPortfolioName('')
+      setMessages(prev => [...prev,
+        { role: 'upload', text: `Selected statement: ${file.name}` },
+        { role: 'choose-upload-destination', fileName: file.name },
+      ])
+    } catch (err) {
+      setMessages(prev => [...prev, { role: 'error', text: `Could not load portfolios: ${err.message}` }])
+    }
+  }
+
+  const chooseUploadDestination = (choice, fileName) => {
+    if (!pendingFile || thinking || creatingPortfolio) return
+    setPendingUploadChoice(choice)
+    if (choice === 'existing') {
+      setMessages(prev => [...prev, { role: 'pick-portfolio', fileName }])
+    } else {
+      setMessages(prev => [...prev, { role: 'create-portfolio', fileName }])
+    }
+  }
+
+  // Typed reply while a statement is waiting: "4", "portfolio 4", "P-4" or part of a name
+  const matchPortfolio = (text) => {
+    const t = text.trim().toLowerCase()
+    const num = t.match(/\d+/)?.[0]
+    if (num) return portfolioList.find(p => String(p.portfolio_id) === num)
+    const byName = portfolioList.filter(p => p.portfolio_name.toLowerCase().includes(t))
+    return byName.length === 1 ? byName[0] : null
+  }
+
+  const choosePortfolio = (p) => {
+    if (!pendingFile || thinking) return
+    setMessages(prev => [...prev, { role: 'user', text: `Portfolio ${p.portfolio_id} — ${p.portfolio_name}` }])
+    upload(pendingFile, String(p.portfolio_id))
+  }
+
+  const createPortfolioAndUpload = async () => {
+    const name = newPortfolioName.trim()
+    if (!pendingFile || !name || thinking || creatingPortfolio) return
+
+    setCreatingPortfolio(true)
+    try {
+      const portfolio = await createPortfolio(name)
+      setPortfolioList(prev => [...prev, portfolio])
+      setMessages(prev => [...prev, {
+        role: 'user',
+        text: `Created portfolio ${portfolio.portfolio_id} — ${portfolio.portfolio_name}`,
+      }])
+      setNewPortfolioName('')
+      upload(pendingFile, String(portfolio.portfolio_id))
+    } catch (err) {
+      setMessages(prev => [...prev, { role: 'error', text: `Could not create portfolio: ${err.message}` }])
+    } finally {
+      setCreatingPortfolio(false)
+    }
+  }
+
+  // Remember what was applied, so follow-up questions know the database changed
+  const markApplied = (documentId, res) => {
+    setMessages(prev => prev.map(m =>
+      m.role === 'statement' && m.document_id === documentId
+        ? { ...m, reconciliation: res.reconciliation,
+            appliedSymbols: [...(m.appliedSymbols ?? []), ...res.applied.map(a => a.symbol)] }
+        : m
+    ))
+  }
+
+  const lastIsStatement = messages.at(-1)?.role === 'statement'
+
   const handleKeyDown = (e) => {
     // Enter sends, Shift+Enter makes a new line
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault()
-      ask(input)
+      send()
     }
+  }
+
+  // Send button / Enter: answers the portfolio question if a statement is waiting, else asks the AI
+  const send = () => {
+    if (pendingFile && pendingUploadChoice !== 'existing') return
+    if (pendingFile && input.trim()) {
+      const p = matchPortfolio(input)
+      if (p) {
+        setInput('')
+        choosePortfolio(p)
+      } else {
+        setMessages(prev => [...prev,
+          { role: 'user', text: input.trim() },
+          { role: 'error', text: 'I could not match that to a portfolio — pick one of the buttons above or type its id.' },
+        ])
+        setInput('')
+      }
+      return
+    }
+    ask(input)
   }
 
   return (
@@ -148,7 +305,13 @@ function CopilotPanel() {
               {(messages.length > 0 || report) && (
                 <button
                   className="copilot-new"
-                  onClick={() => { setMessages([]); setReport(null) }}
+                  onClick={() => {
+                    setMessages([])
+                    setReport(null)
+                    setPendingFile(null)
+                    setPendingUploadChoice(null)
+                    setNewPortfolioName('')
+                  }}
                   disabled={thinking}
                   title="Clear the chat — the AI forgets this conversation (and the report)"
                 >
@@ -180,6 +343,11 @@ function CopilotPanel() {
                     ? 'I have read this Committee report. Ask me to explain any part of it — I can also check the live numbers with my tools.'
                     : 'Ask anything about the portfolios. The agent picks the right tools, reads the database, and shows every step it took.'}
                 </p>
+                {!report && (
+                  <p className="copilot-upload-hint">
+                    📎 Or upload a portfolio statement PDF — I'll read the holdings and compare them with the database.
+                  </p>
+                )}
                 <div className="copilot-suggestions">
                   {(report ? REPORT_SUGGESTIONS : SUGGESTIONS).map(s => (
                     <button key={s} onClick={() => ask(s)}>{s}</button>
@@ -191,6 +359,87 @@ function CopilotPanel() {
             {messages.map((m, i) => {
               if (m.role === 'user') {
                 return <div key={i} className="copilot-msg copilot-msg-user">{m.text}</div>
+              }
+              if (m.role === 'upload') {
+                return <div key={i} className="copilot-msg copilot-msg-user">📎 {m.text}</div>
+              }
+              if (m.role === 'pick-portfolio') {
+                const waiting = pendingFile?.name === m.fileName && pendingUploadChoice === 'existing' && !thinking
+                return (
+                  <div key={i} className="copilot-msg copilot-msg-ai">
+                    <div className="copilot-answer">
+                      <p>Choose an existing portfolio for <strong>{m.fileName}</strong>.</p>
+                    </div>
+                    <div className="copilot-portfolio-pick">
+                      {portfolioList.length ? portfolioList.map(p => (
+                        <button
+                          key={p.portfolio_id}
+                          onClick={() => choosePortfolio(p)}
+                          disabled={!waiting || thinking}
+                        >
+                          <strong>{p.portfolio_id}</strong> · {p.portfolio_name}
+                          <span>{p.investment_style}</span>
+                        </button>
+                      )) : <p className="copilot-upload-empty">No existing portfolios. Choose “New portfolio” above.</p>}
+                    </div>
+                  </div>
+                )
+              }
+              if (m.role === 'choose-upload-destination') {
+                const waiting = pendingFile?.name === m.fileName && pendingUploadChoice === null && !thinking
+                return (
+                  <div key={i} className="copilot-msg copilot-msg-ai">
+                    <div className="copilot-answer">
+                      <p>For <strong>{m.fileName}</strong>, would you like to create a new portfolio or use an existing one?</p>
+                    </div>
+                    <div className="copilot-portfolio-pick">
+                      <button onClick={() => chooseUploadDestination('new', m.fileName)} disabled={!waiting}>
+                        Create a new portfolio
+                      </button>
+                      <button onClick={() => chooseUploadDestination('existing', m.fileName)} disabled={!waiting}>
+                        Use an existing portfolio
+                      </button>
+                    </div>
+                  </div>
+                )
+              }
+              if (m.role === 'create-portfolio') {
+                const waiting = pendingFile?.name === m.fileName && pendingUploadChoice === 'new' && !thinking
+                return (
+                  <div key={i} className="copilot-msg copilot-msg-ai">
+                    <div className="copilot-answer">
+                      <p>Name the new portfolio for <strong>{m.fileName}</strong>.</p>
+                    </div>
+                    <form
+                      className="copilot-portfolio-create"
+                      onSubmit={(e) => { e.preventDefault(); createPortfolioAndUpload() }}
+                    >
+                      <input
+                        aria-label="New portfolio name"
+                        value={newPortfolioName}
+                        onChange={(e) => setNewPortfolioName(e.target.value)}
+                        maxLength={100}
+                        placeholder="Portfolio name"
+                        disabled={!waiting || creatingPortfolio}
+                      />
+                      <button
+                        type="submit"
+                        disabled={!waiting || creatingPortfolio || !newPortfolioName.trim()}
+                      >
+                        {creatingPortfolio ? 'Creating…' : 'Create and upload'}
+                      </button>
+                    </form>
+                  </div>
+                )
+              }
+              if (m.role === 'statement') {
+                return (
+                  <ReconciliationCard
+                    key={`stmt-${m.document_id}`}
+                    statement={m}
+                    onApplied={(res) => markApplied(m.document_id, res)}
+                  />
+                )
               }
               if (m.role === 'error') {
                 return <div key={i} className="copilot-msg copilot-msg-error">⚠️ {m.text}</div>
@@ -224,26 +473,52 @@ function CopilotPanel() {
             {thinking && (
               <div className="copilot-msg copilot-msg-ai copilot-thinking">
                 <span className="copilot-dots"><i /><i /><i /></span>
-                Agent is choosing tools and reading the data…
+                {thinkingText}
+              </div>
+            )}
+
+            {lastIsStatement && !thinking && (
+              <div className="copilot-suggestions">
+                {STATEMENT_SUGGESTIONS.map(s => (
+                  <button key={s} onClick={() => ask(s)}>{s}</button>
+                ))}
               </div>
             )}
           </div>
 
           {/* Input */}
           <div className="copilot-input">
+            <input
+              ref={fileRef}
+              type="file"
+              accept="application/pdf,.pdf"
+              hidden
+              onChange={(e) => { askUploadDestination(e.target.files?.[0]); e.target.value = '' }}
+            />
+            <button
+              className="copilot-attach"
+              onClick={() => fileRef.current?.click()}
+              disabled={thinking}
+              title="Upload a statement PDF — choose a new or existing portfolio"
+              aria-label="Upload statement PDF"
+            >
+              📎
+            </button>
             <textarea
               ref={inputRef}
               rows={2}
               value={input}
               onChange={(e) => setInput(e.target.value)}
               onKeyDown={handleKeyDown}
-              placeholder="Ask about holdings, risk, transactions…"
+              placeholder={pendingFile && pendingUploadChoice === 'existing'
+                ? 'Type the portfolio id (e.g. 4) or choose one above…'
+                : 'Ask about holdings, risk, transactions…'}
               maxLength={1000}
             />
             <button
               className="btn-primary"
-              onClick={() => ask(input)}
-              disabled={!input.trim() || thinking}
+              onClick={send}
+              disabled={!input.trim() || thinking || (pendingFile && pendingUploadChoice !== 'existing')}
             >
               Send
             </button>

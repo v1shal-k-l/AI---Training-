@@ -104,6 +104,14 @@ function InsightsPage() {
 
     getPortfolios().then(data => {
       setPortfolios(data)
+      // 🔐 Only portfolios assigned to you are in the list (the backend would answer 403)
+      if (portfolioId && !data.some(p => p.portfolio_id === Number(portfolioId))) {
+        setSelectedId('')
+        shownId.current = ''
+        setResult(null)
+        setError(`Portfolio ${portfolioId} is not assigned to you.`)
+        return
+      }
       if (portfolioId) {
         saveLastPortfolio(portfolioId)
         setSelectedId(portfolioId)

@@ -17,11 +17,39 @@ const MOCK = {
   createTransaction: false, // ✅ step 11 — POST /portfolios/{id}/transactions (new endpoint)
 }
 
+// ---------- 🔐 Login token ----------
+// Saved in localStorage so a page refresh keeps you signed in. Every request sends it as
+// "Authorization: Bearer <token>"; the backend decides which portfolios you may see.
+const TOKEN_KEY = 'wam_token'
+
+export function getToken() {
+  try { return localStorage.getItem(TOKEN_KEY) } catch { return null }
+}
+
+function saveToken(token) {
+  try {
+    if (token) localStorage.setItem(TOKEN_KEY, token)
+    else localStorage.removeItem(TOKEN_KEY)
+  } catch {
+    // storage blocked — you stay signed in until the tab is closed
+  }
+}
+
+// Called when the backend answers 401 (token expired / account disabled) — App.jsx shows the login page
+let onUnauthorized = () => {}
+export function setUnauthorizedHandler(fn) { onUnauthorized = fn }
+
 // GET/POST to the backend; throws a readable error instead of failing silently.
 // If the backend explains the problem (FastAPI's "detail", e.g.
 // "Cannot sell 999 units of NVDA — only 50 owned"), that becomes the error message.
-async function apiFetch(path, options) {
-  const res = await fetch(`${BASE_URL}${path}`, options)
+async function apiFetch(path, options = {}) {
+  const token = getToken()
+  const headers = { ...(options.headers ?? {}), ...(token ? { Authorization: `Bearer ${token}` } : {}) }
+  const res = await fetch(`${BASE_URL}${path}`, { ...options, headers })
+  if (res.status === 401 && path !== '/auth/login') {
+    saveToken(null)
+    onUnauthorized()
+  }
   if (!res.ok) {
     const body = await res.json().catch(() => null)
     const detail = typeof body?.detail === 'string' ? body.detail : null
@@ -30,6 +58,54 @@ async function apiFetch(path, options) {
   return res.json()
 }
 
+// ---------- Auth ----------
+
+// Returns the user { user_id, username, full_name, role } and saves the token
+export async function login(username, password) {
+  const data = await apiFetch('/auth/login', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username, password })
+  })
+  saveToken(data.access_token)
+  return data.user
+}
+
+export function logout() {
+  saveToken(null)
+  try { sessionStorage.clear() } catch { /* nothing cached */ }   // cached committee reports
+}
+
+// The signed-in user + portfolio_ids (null for admin = all). Throws if the token is no longer valid.
+export async function getMe() {
+  return apiFetch('/auth/me')
+}
+
+// ---------- Admin: who covers which portfolio ----------
+
+export async function getAnalysts() {
+  return apiFetch('/admin/analysts')
+}
+
+export async function getAssignments() {
+  return apiFetch('/admin/assignments')
+}
+
+// Shuffle every portfolio across the analysts (random, but even). Returns { message, assignments }
+export async function redistributeAssignments() {
+  return apiFetch('/admin/assignments/redistribute', { method: 'POST' })
+}
+
+export async function assignPortfolio(portfolioId, userId) {
+  return apiFetch(`/admin/assignments/${portfolioId}`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ user_id: Number(userId) })
+  })
+}
+
+// ---------- Portfolios ----------
+
 export async function getPortfolios() {
   if (MOCK.portfolios) {
     const res = await fetch('/mock/portfolios.json')
@@ -37,6 +113,14 @@ export async function getPortfolios() {
   }
   // Backend returns exactly the fields the pages use — no conversion needed
   return apiFetch('/portfolios')
+}
+
+export async function createPortfolio(portfolioName) {
+  return apiFetch('/portfolios', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ portfolio_name: portfolioName })
+  })
 }
 
 export async function getHoldings(portfolioId) {
@@ -176,6 +260,32 @@ export async function getFeedback() {
 //           stages, review_status, latency_ms, token_usage, model_id, ... }
 export async function runCommittee(portfolioId) {
   return apiFetch(`/portfolios/${portfolioId}/committee`, { method: 'POST' })
+}
+
+// 📎 Upload a portfolio statement PDF (Ask AI panel). The AI reads the holdings and the
+// backend compares them with the database — nothing is changed yet.
+// Returns { document_id, file_name, extracted_holdings, reconciliation: { rows, counts, in_sync },
+//           run_id, latency_ms, token_usage, model_id, mlflow_url, ... }
+export async function uploadStatement(portfolioId, file) {
+  const form = new FormData()
+  form.append('file', file)
+  // No Content-Type header: the browser sets multipart/form-data with the boundary
+  return apiFetch(`/portfolios/${portfolioId}/document-upload`, { method: 'POST', body: form })
+}
+
+// Compare a saved statement with the holdings as they are now
+export async function getReconciliation(portfolioId, documentId) {
+  return apiFetch(`/portfolios/${portfolioId}/reconciliation/${documentId}`)
+}
+
+// Apply the ticked rows. Only symbols are sent — the backend takes the units from the saved
+// extraction. Returns { applied, skipped, message, reconciliation }
+export async function applyReconciliation(portfolioId, documentId, symbols) {
+  return apiFetch(`/portfolios/${portfolioId}/apply-reconciliation`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ document_id: documentId, symbols })
+  })
 }
 
 // Ask the read-only AI agent a question (✨ Ask AI panel).

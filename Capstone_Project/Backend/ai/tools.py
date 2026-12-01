@@ -6,6 +6,9 @@ so the same numbers can be reused later by the evaluation scorers to check the A
 The @tool wrappers are what the LLM sees; MLflow autolog records each call as a TOOL span.
 """
 
+from contextlib import contextmanager
+from contextvars import ContextVar
+
 from langchain_core.tools import tool
 
 from ai import config  # noqa: F401  (loads Backend/.env before database reads DB_* vars)
@@ -14,9 +17,33 @@ from database import get_db_connection
 CONCENTRATION_LIMIT_PCT = 20.0
 
 
+# ---------- who is asking (login scope) ----------
+# The backend wraps every AI call in `portfolio_scope(user's ids)`, so the tools only see the
+# portfolios assigned to the signed-in analyst. None = no limit (admin, evaluation scripts).
+
+_allowed_ids: ContextVar[frozenset[int] | None] = ContextVar("allowed_portfolio_ids", default=None)
+
+
+@contextmanager
+def portfolio_scope(portfolio_ids):
+    token = _allowed_ids.set(None if portfolio_ids is None else frozenset(portfolio_ids))
+    try:
+        yield
+    finally:
+        _allowed_ids.reset(token)
+
+
+def _allowed(portfolio_id: int) -> bool:
+    ids = _allowed_ids.get()
+    return ids is None or portfolio_id in ids
+
+
 # ---------- plain functions ----------
 
 def load_holdings(portfolio_id: int) -> dict:
+    if not _allowed(portfolio_id):
+        # Same answer as a missing portfolio, so the AI can't reveal other analysts' portfolios
+        return {"error": f"Portfolio {portfolio_id} not found"}
     conn = get_db_connection()
     cur = conn.cursor()
     try:
@@ -133,7 +160,7 @@ def load_portfolios() -> list[dict]:
             SELECT portfolio_id, portfolio_name, investment_style, base_currency
             FROM portfolios ORDER BY portfolio_id;
         """)
-        return [dict(r) for r in cur.fetchall()]
+        return [dict(r) for r in cur.fetchall() if _allowed(r["portfolio_id"])]
     finally:
         cur.close()
         conn.close()
@@ -174,6 +201,8 @@ def check_sectors(portfolio_id: int) -> dict:
 @tool
 def get_recent_transactions(portfolio_id: int, limit: int = 5) -> list[dict]:
     """Get the most recent buy/sell transactions of a portfolio (newest first)."""
+    if not _allowed(portfolio_id):
+        return [{"error": f"Portfolio {portfolio_id} not found"}]
     conn = get_db_connection()
     cur = conn.cursor()
     try:

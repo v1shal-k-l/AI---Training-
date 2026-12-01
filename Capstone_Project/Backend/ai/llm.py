@@ -3,13 +3,14 @@ from langchain_openai import ChatOpenAI
 from ai import config
 
 
-def get_llm() -> ChatOpenAI:
-    """Chat model for the agent. Both providers speak the OpenAI format, so ChatOpenAI works for both."""
+def get_llm(max_tokens: int | None = None) -> ChatOpenAI:
+    """Chat model for the agent. Both providers speak the OpenAI format, so ChatOpenAI works for both.
+    max_tokens: override the default output limit (e.g. statement extraction needs more room)."""
     common = dict(
         model=config.MODEL_ID,
         base_url=config.LLM_BASE_URL,
         api_key=config.require_api_key(),
-        max_tokens=config.MODEL_MAX_TOKENS,
+        max_tokens=max_tokens or config.MODEL_MAX_TOKENS,
         timeout=config.MODEL_TIMEOUT_S,
         max_retries=1,
     )
